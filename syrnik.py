@@ -1,8 +1,8 @@
-"""# Syrnik Tvorojnii by JeusDEV v0.0.1.
+"""# Syrnik Tvorojnii by JeusDEV v0.0.2-dev.
 
 Python 3.9+, no dependencies.
 
-Run in a terminal with ANSI color support.
+Run in a terminal with ANSI color support (24-bit TrueColor or 256-color fallback).
 Works on Windows, macOS, and Linux.
 Oversized models fit the window.
 Ctrl+C exits cleanly.
@@ -12,6 +12,7 @@ Usage:
     python syrnik.py -p -m -r             # pixel mode, interactive, reversed movement
     python syrnik.py -sc 2 -sp 90 -bg -r  # big and fast, no background, reversed rotation
     python syrnik.py -sy ".:#@" -f 60 -u  # custom ramp, 60 fps, auto rebuild
+    python syrnik.py -c256                # force 256-color palette for legacy terminals
 
 WARN: Please enable (-u | --update-build) to rebuild the model on window resize;
     useful for long sessions, costs a short rebuild pause.
@@ -19,9 +20,11 @@ WARN: Please enable (-u | --update-build) to rebuild the model on window resize;
 If (-p | --pixel) is enabled, custom ramp (-sy | --symbols) has no effect.
 If (-m | --manual) is enabled, (-r | --reverse) flips the arrow controls.
 Manual mode (-m) requires an interactive terminal on stdin.
+256-color mode (-c256 | --color-256) is enabled automatically if TrueColor is not detected.
 """
 
 import argparse
+import logging
 import math
 import os
 import shutil
@@ -30,6 +33,7 @@ import sys
 import time
 from contextlib import contextmanager
 from typing import Generator, Optional
+from functools import lru_cache
 
 if sys.platform.startswith("win"):  # static analyzer bypass
     import ctypes
@@ -42,24 +46,40 @@ else:
 
 TAU = math.tau
 MAX_RGB = 255
+MAX_RGB_FLOAT = float(MAX_RGB)
 ESC = "\x1b["
 RESET = ESC + "0m"
 BG_BLACK = ESC + "40m"
-# RAMP = "MhAXsri;:,."
-RAMP = "FUCK,."  # "▮"
+RAMP = "MhAXsri;:,."
+# RAMP = "FUCK,."  # "▮"  # indev pls
+
+ARGS_DEFAULT = {
+    "scale": 1.0,
+    "speed": 32.0,
+    "symbols": RAMP,
+    "fps": 30.0,
+    "pixel": False,
+    "no_background": True,
+    "reverse": False,
+    "manual": False,
+    "update_build": False,
+    "color_256": False,
+}
 
 RenderResult = tuple[list[str], list[Optional[tuple[int, int, int]]]]
 
-
-def clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
-    """Clamp x to [lo, hi]."""
-    return max(lo, min(hi, x))
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    datefmt="%H:%M:%S",
+)
+logger = logging.getLogger(__name__)
 
 
 def shak_noise(x: float, y: float, z: float) -> float:
     """Deterministic interpolated 3D value noise.
 
-    Do not ask how and why. Calculated in my mind.
+    Do not ask how and why. Calculated in REPLICA collective intelligence.
 
     "Shak." - (c) mcKisco.
     """
@@ -79,6 +99,11 @@ def shak_noise(x: float, y: float, z: float) -> float:
              lerp(h(ix, iy + 1, iz + 1), h(ix + 1, iy + 1, iz + 1), u), v),
         w,
     )
+
+
+def clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
+    """Clamp x to [lo, hi]."""
+    return max(lo, min(hi, x))
 
 
 def build_model(detail: float = 1.0) -> list:
@@ -132,7 +157,7 @@ def build_model(detail: float = 1.0) -> list:
                     yf = 1.0
             else:
                 yf = 1.0
-            # Forming list of points
+            # Forming a new point
             points.append((
                 px, py, pz,
                 nx / length, ny / length, nz / length,
@@ -159,7 +184,8 @@ def render(
     zoom = min(35.0 * scale, (width - 4) / 2.25, (height - 3) / 1.11)
     zoom = max(zoom, 0.1)
     cx, cy = (width - 1) * 0.5, (height - 1) * 0.5
-    sym_last = len(symbols) - 1
+    symbols_local = symbols  # avoid global call
+    sym_last = len(symbols_local) - 1
     w, h = width, height
     for x, y, z, nx, ny, nz, base, texture, y_factor in points:
         xx = c * x + s * z
@@ -185,13 +211,19 @@ def render(
         if depth <= depths[idx]:
             continue
         depths[idx] = depth
-        # Like a post processing
+        # Like a post processing; ang shine * light -> to rgb
         d1 = -0.43 * nnx + 0.66 * nny + 0.615 * facing
         d1 = max(d1, 0.0)
         light = 0.6 + 0.88 * d1
         sh1 = -0.23 * nnx + 0.35 * nny + 0.908 * facing
-        shine = 0.15 * sh1 ** 16 if sh1 > 0.0 else 0.0
-        s255 = float(MAX_RGB) * shine
+        if sh1 > 0.0:  # avoid pow for better performance
+            sh2 = sh1 * sh1
+            sh4 = sh2 * sh2
+            sh8 = sh4 * sh4
+            shine = 0.15 * (sh8 * sh8)
+        else:
+            shine = 0.0
+        s255 = MAX_RGB_FLOAT * shine
         # Final color
         br, bg, bb = base
         r = int((br * light + s255) * 0.125) * 8
@@ -206,13 +238,10 @@ def render(
             g = int(g * y_factor)
             b = int(b * y_factor)
         colors[idx] = (r, g, b)
-        # Ramp density
+        # Sy ramp density - keep between 0.0-1.0
         density = 0.05 + 0.85 * light + 0.10 * (texture - 0.5)
-        if density < 0.0:
-            density = 0.0
-        elif density > 1.0:
-            density = 1.0
-        chars[idx] = symbols[int(density * sym_last)]
+        0.0 if density < 0.0 else (1.0 if density > 1.0 else density)
+        chars[idx] = symbols_local[int(density * sym_last)]
     return chars, colors
 
 
@@ -228,6 +257,48 @@ def compute_detail(scale: float, width: int, height: int) -> float:
     return base * factor
 
 
+def supports_truecolor() -> bool:
+    """Detect if the current terminal supports 24-bit TrueColor."""
+    term = os.environ.get("TERM", "").lower()
+    return bool(
+        any(k in term for k in ("truecolor", "24bit", "kitty", "alacritty", "xterm-direct"))
+        or os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit")
+        or os.environ.get("TERM_PROGRAM", "").lower() in ("iterm.app", "vscode", "hyper", "wezterm")
+        or os.environ.get("WT_SESSION")
+        or os.environ.get("TERMUX_VERSION")
+        or sys.platform.startswith("win")  # other platforms
+    )
+
+
+def rgb_to_ansi256(r: int, g: int, b: int) -> int:
+    """Convert 24-bit RGB to the nearest 8-bit (256-color) ANSI index."""
+    if r == g == b:  # grayscale check (232-255)
+        if r < 8:
+            return 16
+        if r > 248:
+            return 231
+        return round(((r - 8) / 247) * 24) + 232
+    # 6x6x6 color cube (16-231)
+    ri = round((r / 255) * 5)
+    gi = round((g / 255) * 5)
+    bi = round((b / 255) * 5)
+    return 16 + 36 * ri + 6 * gi + bi
+
+
+def make_color_formatter(ansi_code: str, has_bg: bool, use_256: bool):
+    """Return a cached RGB -> ANSI escape sequence function bound to mode flags."""
+    prefix = "" if has_bg else RESET
+    @lru_cache(maxsize=4096)
+    def fmt(rgb: tuple[int, int, int]) -> str:
+        if use_256:
+            # Calculated once; index is retrieved by o(1) for subsequent frames
+            idx = rgb_to_ansi256(*rgb)
+            return f"{prefix}{ESC}{ansi_code};5;{idx}m"
+        r, g, b = rgb
+        return f"{prefix}{ESC}{ansi_code};2;{r};{g};{b}m"
+    return fmt
+
+
 def encode_frame(
     chars: list[str],
     colors: list[Optional[tuple[int, int, int]]],
@@ -235,34 +306,30 @@ def encode_frame(
     height: int,
     use_pixel_mode: bool = False,
     has_bg: bool = True,
+    use_256: bool = False,
+    fmt_color=None,
 ) -> str:
     """Serialize chars + colors into one ANSI frame string."""
+    if fmt_color is None:
+        ansi_code = "48" if use_pixel_mode else "38"
+        fmt_color = make_color_formatter(ansi_code, has_bg, use_256)
+    buffer_space = [" "] * len(chars) if use_pixel_mode else chars
     out = [ESC + "H"]
-    current_color = None
-    ansi_code = "48" if use_pixel_mode else "38"
+    current_seq: Optional[str] = None
+    empty_seq = (fmt_color((0, 0, 0))
+        if use_pixel_mode
+        else RESET + BG_BLACK
+    ) if has_bg else RESET
     for row in range(height):
         if row:
             out.append(ESC + f"{row + 1};1H")
         for idx in range(row * width, (row + 1) * width):
             color = colors[idx]
-            if use_pixel_mode:
-                if color is None:
-                    target_color = None if not has_bg else (0, 0, 0)
-                else:
-                    target_color = color
-                char_to_print = " "
-            else:
-                target_color = color
-                char_to_print = chars[idx] if color is not None else " "
-            if target_color != current_color:
-                if target_color is None:
-                    out.append(RESET if not has_bg else RESET + BG_BLACK)
-                else:
-                    if not has_bg:
-                        out.append(RESET)
-                    out.append(ESC + f"{ansi_code};2;%d;%d;%dm" % target_color)
-                current_color = target_color
-            out.append(char_to_print)
+            target_seq = empty_seq if color is None else fmt_color(color)
+            if target_seq != current_seq:
+                out.append(target_seq)
+                current_seq = target_seq
+            out.append(buffer_space[idx])
     return "".join(out)
 
 
@@ -350,35 +417,32 @@ def positive(value: str) -> float:
     return number
 
 
-def main() -> None:
-    """Parse args, then run the render loop until Ctrl+C.
+def main(args: Optional[argparse.Namespace] = None) -> None:
+    """Listen args, then run the render loop until Ctrl+C.
 
     Rebuilds the model on window resize only with -u.
     Arrow keys drive rotation in -m mode.
     """
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("-sc", "--scale", type=positive, default=1.0, help="model size multiplier (default: 1)")
-    parser.add_argument("-sp", "--speed", type=positive, default=32.0, help="degrees per second (default: 32)")
-    parser.add_argument("-sy", "--symbols", type=str, default=RAMP, help=f"symbols to render in ascii mode (default: \"{RAMP}\")")
-    parser.add_argument("-f", "--fps", type=positive, default=30.0, help="maximum frames per second (default: 30)")
-    parser.add_argument("-p", "--pixel", action="store_true", help="color background instead of symbols (default: False)")
-    parser.add_argument("-bg", "--no-background", action="store_false", help="remove background (default: True)")
-    parser.add_argument("-r", "--reverse", action="store_true", help="controls direction of rotation (default: False)")
-    parser.add_argument("-m", "--manual", action="store_true", help="enable interactive arrow keys control mode (default: False)")
-    parser.add_argument("-u", "--update-build", action="store_true", help="rebuild model on window resize (default: False)")
-    args = parser.parse_args()
+    if args is None:
+        args = argparse.Namespace(**ARGS_DEFAULT)
+
     if args.manual and not sys.stdin.isatty():
-        parser.error("(!) -m requires an interactive terminal on stdin")
+        logger.error("(!) -m requires an interactive terminal on stdin")
+        raise SystemExit(2)
     if not sys.stdout.isatty():
-        parser.error("(!) run this script directly in a terminal, without redirecting output")
+        logger.error("(!) run this script directly in a terminal, without redirecting output")
+        raise SystemExit(2)
+
     if args.reverse:
         rotation_direction = 1
     else:
         rotation_direction = -1
+
     if sys.platform.startswith("win"):
         arrow_func = get_arrow_direction_win
     else:
         arrow_func = get_arrow_direction_unix
+
     symbols_ramp = args.symbols[::-1]
     # Ctrl+C handling
     previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
@@ -389,12 +453,23 @@ def main() -> None:
     current_speed_pct = 0.0
     accel_smoothing = 5.0
     decel_smoothing = 12.0
+
+    rotation_direction = 1 if args.reverse else -1
+    base_speed_rad = math.radians(args.speed)
+    signed_speed_rad = rotation_direction * base_speed_rad
+    frame_duration = 1.0 / args.fps
+
     try:
         with terminal(args.no_background, args.manual):
             start = time.perf_counter()
             last_size = None
             last_frame_time = start
             buf = sys.stdout.buffer
+            fmt_color = make_color_formatter(
+                "48" if args.pixel else "38",
+                args.no_background,
+                args.color_256 or not supports_truecolor(),
+            )
             while True:
                 frame_start = time.perf_counter()
                 dt = frame_start - last_frame_time
@@ -413,22 +488,19 @@ def main() -> None:
                             current_detail = new_detail
                 if args.manual:
                     target_dir = float(arrow_func())
-                    if args.reverse:
-                        target_dir = -target_dir
                     # Control speed with deltaTime
-                    if target_dir != 0:
+                    if target_dir != 0.0:
                         blend = 1.0 - math.exp(-accel_smoothing * dt)
                         current_speed_pct += (target_dir - current_speed_pct) * blend
                     else:
                         blend = 1.0 - math.exp(-decel_smoothing * dt)
                         current_speed_pct += (0.0 - current_speed_pct) * blend
                     # Rotate object with calculated bias
-                    speed_rad = math.radians(args.speed) * current_speed_pct
-                    current_angle = (current_angle + speed_rad * dt) % TAU
+                    current_angle = (current_angle + signed_speed_rad * current_speed_pct * dt) % TAU
                     angle = current_angle
                 else:
                     # Standard automatic rotation. Negative yaw moves object clockwise
-                    angle = rotation_direction * math.radians(args.speed) * (frame_start - start) % TAU
+                    angle = (signed_speed_rad * (frame_start - start)) % TAU
                 chars, colors = render(
                     points=points,
                     angle=angle,
@@ -445,15 +517,23 @@ def main() -> None:
                     height=height,
                     use_pixel_mode=args.pixel,
                     has_bg=args.no_background,
+                    fmt_color=fmt_color,
                 ).encode("utf-8"))
                 buf.flush()
-                delay = 1.0 / args.fps - (time.perf_counter() - frame_start)
+                delay = frame_duration - (time.perf_counter() - frame_start)
                 if delay > 0:
                     time.sleep(delay)
     except KeyboardInterrupt:
-        pass
+        logger.warning("(!) KeyboardInterrupt")
     finally:
         signal.signal(signal.SIGTERM, previous)
+
+
+def record(duration: float = 11.25):
+    # NOTE: test only!
+    """."""
+    logger.info("SKIP")
+    raise KeyboardInterrupt
 
 
 class Input:
@@ -471,5 +551,29 @@ class Arcade:
     pass
 
 
+class Sound:
+    """Blep."""
+    pass
+
+
 if __name__ == "__main__":
-    main()
+    ad = ARGS_DEFAULT
+    ad_bmap = { True: "store_false", False: "store_true" }  # reverse: arg specifying means state change
+
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+
+    parser.add_argument("-sc", "--scale", type=positive, default=(_val:=ad["scale"]), help=f"model size multiplier (default: {_val})")
+    parser.add_argument("-sp", "--speed", type=positive, default=(_val:=ad["speed"]), help=f"degrees per second (default: {_val})")
+    parser.add_argument("-sy", "--symbols", type=str, default=(_val:=ad["symbols"]), help=f"symbols to render in ascii mode (default: \"{_val}\")")
+    parser.add_argument("-f", "--fps", type=positive, default=(_val:=ad["fps"]), help=f"maximum frames per second (default: {_val})")
+
+    parser.add_argument("-p", "--pixel", action=ad_bmap[_val:=ad["pixel"]], help=f"color background instead of symbols (default: {_val})")
+    parser.add_argument("-bg", "--no-background", action=ad_bmap[_val:=ad["no_background"]], help=f"remove background (default: {_val})")
+    parser.add_argument("-r", "--reverse", action=ad_bmap[_val:=ad["reverse"]], help=f"controls direction of rotation (default: {_val})")
+    parser.add_argument("-m", "--manual", action=ad_bmap[_val:=ad["manual"]], help=f"enable interactive arrow keys control mode (default: {_val})")
+
+    parser.add_argument("-u", "--update-build", action=ad_bmap[_val:=ad["update_build"]], help=f"rebuild model on window resize (default: {_val})")
+    parser.add_argument("-c256", "--color-256", action=ad_bmap[_val:=ad["color_256"]], help=f"use 256-color palette instead of TrueColor (default: {_val})")
+
+    args = parser.parse_args()
+    main(args=args)
