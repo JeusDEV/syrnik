@@ -433,11 +433,6 @@ def main(args: Optional[argparse.Namespace] = None) -> None:
         logger.error("(!) run this script directly in a terminal, without redirecting output")
         raise SystemExit(2)
 
-    if args.reverse:
-        rotation_direction = 1
-    else:
-        rotation_direction = -1
-
     if sys.platform.startswith("win"):
         arrow_func = get_arrow_direction_win
     else:
