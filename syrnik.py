@@ -240,7 +240,7 @@ def render(
         colors[idx] = (r, g, b)
         # Sy ramp density - keep between 0.0-1.0
         density = 0.05 + 0.85 * light + 0.10 * (texture - 0.5)
-        0.0 if density < 0.0 else (1.0 if density > 1.0 else density)
+        density = 0.0 if density < 0.0 else (1.0 if density > 1.0 else density)
         chars[idx] = symbols_local[int(density * sym_last)]
     return chars, colors
 
